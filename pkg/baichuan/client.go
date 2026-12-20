@@ -95,6 +95,7 @@ type Client struct {
 	deviceMu     queryMutex
 	device       DeviceInfo
 	deviceKnown  bool
+	talkReturn   atomic.Pointer[talkReturnHandler]
 
 	readBuffers previewBuffers
 }
@@ -237,6 +238,9 @@ func (c *Client) readLoop() {
 		}
 		if msg.binary && msg.header.Command == commandPreview && preview != nil && responseError(msg.header) == nil {
 			preview.deliver(msg)
+		}
+		if msg.binary && msg.header.Command == commandTalkData && pending.response == nil {
+			c.deliverTalkReturn(msg)
 		}
 	}
 }

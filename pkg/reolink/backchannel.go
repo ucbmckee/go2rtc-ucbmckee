@@ -37,6 +37,7 @@ type backchannel struct {
 	format          baichuan.TalkFormat
 	allowDownsample bool
 	start           talkStarter
+	duplex          *duplex
 
 	mu           sync.Mutex
 	closed       bool
@@ -203,6 +204,9 @@ func (b *backchannel) Write(ctx context.Context, payload []byte) (err error) {
 }
 
 func (b *backchannel) armIdle() {
+	if b.duplex != nil && len(b.samples) == 0 {
+		return
+	}
 	b.idleAt = time.Now().Add(talkIdleTimeout)
 	wait := talkIdleTimeout
 	if len(b.samples) > 0 {
@@ -235,6 +239,11 @@ func (b *backchannel) writeBlock(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if b.duplex != nil {
+		if err := b.duplex.checkReturn(); err != nil {
+			return err
+		}
+	}
 	// Replacing the sender can interrupt the wait. The shared socket write belongs to the producer.
 	if err := b.talk.WriteBlock(b.ctx, block); err != nil {
 		return err
@@ -251,6 +260,9 @@ func (b *backchannel) open() error {
 	if b.talk != nil {
 		return nil
 	}
+	if err := b.ctx.Err(); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(b.ctx, baichuan.DefaultTimeout)
 	start := b.start
 	if start == nil {
@@ -258,9 +270,16 @@ func (b *backchannel) open() error {
 	}
 	talk, err := start(ctx)
 	if err == nil {
-		if format := talk.Format(); format != b.format {
+		format := talk.Format()
+		if b.duplex == nil {
+			format.Mode = b.format.Mode
+		}
+		if format != b.format {
 			err = fmt.Errorf("reolink: talkback format changed from %+v to %+v", b.format, format)
-		} else {
+		} else if b.duplex != nil {
+			err = b.duplex.attach(talk)
+		}
+		if err == nil {
 			b.talk = talk
 			b.reset()
 			// An accepted session holds the speaker before the first audio block.
@@ -297,6 +316,9 @@ func (b *backchannel) closeIdle() {
 			}
 			return
 		}
+	}
+	if b.duplex != nil {
+		return // Flush a partial block, but keep the call open for microphone returns.
 	}
 	if wait := time.Until(b.idleAt); wait > 0 {
 		b.idle.Reset(wait)
@@ -336,6 +358,9 @@ func (b *backchannel) closeSession(ctx context.Context, timeout time.Duration) e
 	if b.talk == nil {
 		return nil
 	}
+	if b.duplex != nil {
+		b.duplex.session.Store(nil)
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	err := b.talk.Close(ctx)
 	cancel()
@@ -346,6 +371,7 @@ func (b *backchannel) closeSession(ctx context.Context, timeout time.Duration) e
 }
 
 func (b *backchannel) Close() error {
+	b.cancel()
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()

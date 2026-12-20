@@ -38,7 +38,7 @@ type talkAudioConfig struct {
 type talkAbility struct {
 	Version  string       `xml:"version,attr"`
 	Duplexes []talkDuplex `xml:"duplexList"`
-	Modes    []talkMode   `xml:"audioStreamModeList"`
+	Modes    []string     `xml:"audioStreamModeList>audioStreamMode"`
 	Configs  []struct {
 		Value talkAudioConfig `xml:"audioConfig"`
 	} `xml:"audioConfigList"`
@@ -46,10 +46,6 @@ type talkAbility struct {
 
 type talkDuplex struct {
 	Value string `xml:"duplex"`
-}
-
-type talkMode struct {
-	Value string `xml:"audioStreamMode"`
 }
 
 type talkAbilityEnvelope struct {
@@ -99,7 +95,7 @@ func decodeTalkAbility(b []byte) (*talkAbility, error) {
 		}
 	}
 	for _, option := range ability.Modes {
-		if len(option.Value) > maxTalkAbilityText {
+		if len(option) > maxTalkAbilityText {
 			return nil, fmt.Errorf("talk ability exceeds semantic limits")
 		}
 	}
@@ -111,7 +107,7 @@ func decodeTalkAbility(b []byte) (*talkAbility, error) {
 	return envelope.Ability, nil
 }
 
-func selectTalkConfig(channel uint8, ability *talkAbility, sampleRate uint32) (talkConfig, error) {
+func selectTalkConfig(channel uint8, ability *talkAbility, sampleRate uint32, mix bool) (talkConfig, error) {
 	if len(ability.Duplexes) == 0 || len(ability.Modes) == 0 {
 		return talkConfig{}, &UnsupportedTalkError{Reason: "incomplete ability"}
 	}
@@ -155,12 +151,18 @@ func selectTalkConfig(channel uint8, ability *talkAbility, sampleRate uint32) (t
 			break
 		}
 	}
-	mode := ability.Modes[0].Value
+	mode, preferred := ability.Modes[0], "speaker"
+	if mix {
+		mode, preferred = "", "mixAudioStream"
+	}
 	for _, option := range ability.Modes {
-		if strings.EqualFold(option.Value, "speaker") {
-			mode = option.Value
+		if strings.EqualFold(option, preferred) {
+			mode = option
 			break
 		}
+	}
+	if mix && mode == "" {
+		return talkConfig{}, &UnsupportedTalkError{Reason: "mixAudioStream missing"}
 	}
 	return talkConfig{
 		Version: version, Channel: channel, Duplex: duplex, Mode: mode, Audio: audio,

@@ -43,7 +43,8 @@ func TestClientTalk(t *testing.T) {
 			t.Fatalf("unexpected info packet: %+v, %v", packet, err)
 		}
 		format := talk.Format()
-		if format != probed || format.SampleRate != test.want || format.SamplePrecision != 16 || format.SamplesPerBlock != 1016 {
+		if format != probed || format.SampleRate != test.want || format.SamplePrecision != 16 ||
+			format.SamplesPerBlock != 1016 || format.Mode != "speaker" {
 			t.Fatalf("unexpected format: probed=%+v started=%+v", probed, format)
 		}
 		encoder := ADPCMEncoder{}
@@ -149,13 +150,16 @@ func TestSpeakerQueryCanTimeOut(t *testing.T) {
 
 func TestCanceledTalkConfigReleasesSpeaker(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		status uint16
-		stop   bool
+		name      string
+		status    uint16
+		exclusive bool
+		stop      bool
 	}{
 		{name: "late acceptance", status: 200, stop: true},
 		{name: "missing reply", stop: true},
 		{name: "late refusal", status: 409},
+		{name: "exclusive late acceptance", status: 200, exclusive: true, stop: true},
+		{name: "exclusive missing reply", exclusive: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -165,7 +169,7 @@ func TestCanceledTalkConfigReleasesSpeaker(t *testing.T) {
 				defer cancel()
 				done := make(chan error, 1)
 				go func() {
-					if err := cam.client.startTalk(ctx, talkConfig{Channel: 2}); !errors.Is(err, context.Canceled) {
+					if err := cam.client.startTalk(ctx, talkConfig{Channel: 2}, test.exclusive); !errors.Is(err, context.Canceled) {
 						t.Errorf("start returned %v, want cancellation", err)
 					}
 					if cam.client.ctx.Err() != nil {
@@ -201,6 +205,31 @@ func TestCanceledTalkConfigReleasesSpeaker(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestExclusiveTalkBusyDoesNotResetSpeaker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cam := newTestCamera(t, "admin", "password", nil)
+		requireNoError(t, cam.peer.SetDeadline(time.Now().Add(time.Second)))
+		done := make(chan error, 1)
+		go func() {
+			done <- cam.client.startTalk(context.Background(), talkConfig{Channel: 2}, true)
+			_ = cam.client.Close()
+		}()
+		req, err := readFrame(cam.peer, cam.cfg.Limits)
+		requireNoError(t, err)
+		if req.header.Command != commandTalkConfig || req.header.Channel != 2 {
+			t.Fatalf("unexpected talk configuration: %+v", req.header)
+		}
+		requireNoError(t, writeTestReply(cam.peer, req.header, 422, nil, nil, cipherState{}, false))
+		if next, err := readFrame(cam.peer, cam.cfg.Limits); !errors.Is(err, io.EOF) {
+			t.Fatalf("busy speaker led to command %d: %v", next.header.Command, err)
+		}
+		var status *StatusError
+		if err = <-done; !errors.As(err, &status) || status.Code != 422 {
+			t.Fatalf("busy start returned %v, want status 422", err)
+		}
+	})
 }
 
 func TestTalkWriteFailureEndsSharedPreview(t *testing.T) {
@@ -314,7 +343,7 @@ func serveTalk(conn net.Conn, cfg Config, aes cipherState) error {
 func TestSelectTalkConfigSkipsInvalidADPCMProfile(t *testing.T) {
 	ability := &talkAbility{
 		Duplexes: []talkDuplex{{Value: "fullDuplex"}},
-		Modes:    []talkMode{{Value: "speaker"}},
+		Modes:    []string{"speaker"},
 	}
 	for _, option := range []struct {
 		samples uint32
@@ -328,11 +357,15 @@ func TestSelectTalkConfigSkipsInvalidADPCMProfile(t *testing.T) {
 		}})
 	}
 	for _, sampleRate := range []uint32{0, 16000} {
-		config, err := selectTalkConfig(0, ability, sampleRate)
+		config, err := selectTalkConfig(0, ability, sampleRate, false)
 		requireNoError(t, err)
 		if config.Audio.SamplesPerBlock != 1016 || config.Audio.SoundTrack != "mono" {
 			t.Fatalf("selected unsafe profile: %+v", config.Audio)
 		}
+	}
+	var unsupported *UnsupportedTalkError
+	if _, err := selectTalkConfig(0, ability, 16000, true); !errors.As(err, &unsupported) {
+		t.Fatalf("speaker-only camera accepted for mix talk: %v", err)
 	}
 }
 
@@ -359,10 +392,10 @@ func TestSelectTalkConfigRejectsIncompleteAbility(t *testing.T) {
 		name    string
 		ability talkAbility
 	}{
-		{name: "duplex", ability: talkAbility{Modes: []talkMode{{Value: "speaker"}}}},
+		{name: "duplex", ability: talkAbility{Modes: []string{"speaker"}}},
 		{name: "mode", ability: talkAbility{Duplexes: []talkDuplex{{Value: "fullDuplex"}}}},
 		{name: "ADPCM", ability: talkAbility{
-			Duplexes: []talkDuplex{{Value: "fullDuplex"}}, Modes: []talkMode{{Value: "speaker"}},
+			Duplexes: []talkDuplex{{Value: "fullDuplex"}}, Modes: []string{"speaker"},
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -371,7 +404,7 @@ func TestSelectTalkConfigRejectsIncompleteAbility(t *testing.T) {
 					Value talkAudioConfig `xml:"audioConfig"`
 				}{Value: valid})
 			}
-			if _, err := selectTalkConfig(0, &test.ability, 0); err == nil {
+			if _, err := selectTalkConfig(0, &test.ability, 0, false); err == nil {
 				t.Fatal("accepted incomplete talk ability")
 			}
 		})

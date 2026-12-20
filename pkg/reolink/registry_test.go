@@ -71,8 +71,8 @@ func (i *fakeProfileInput) Read(ctx context.Context) (baichuan.MediaPacket, erro
 	}
 }
 
-func (i *fakeProfileInput) ProbeTalk(ctx context.Context, _ uint8, sampleRate uint32) (baichuan.TalkFormat, error) {
-	i.probeRate.Store(sampleRate)
+func (i *fakeProfileInput) ProbeTalk(ctx context.Context, s *source) (baichuan.TalkFormat, error) {
+	i.probeRate.Store(s.talkRate)
 	i.talks.Add(1)
 	if i.probeTalk != nil {
 		return i.talk, i.probeTalk(ctx)

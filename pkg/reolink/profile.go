@@ -177,7 +177,11 @@ func (p *Producer) run(input profileInput, probe mediaProbe, dialDone <-chan str
 	err := p.prepareStart(input, &probe)
 	probe.release()
 	started := err == nil
+	var stopDuplex func()
 	if started {
+		if p.source.aec {
+			stopDuplex = p.talk.duplex.start(p.talk)
+		}
 		err = p.read(input)
 	}
 	// Finish discovery on the original live input before retiring its preview.
@@ -191,6 +195,9 @@ func (p *Producer) run(input profileInput, probe mediaProbe, dialDone <-chan str
 			break
 		}
 		err = p.read(input)
+	}
+	if stopDuplex != nil {
+		stopDuplex()
 	}
 	p.finish(input, err)
 }

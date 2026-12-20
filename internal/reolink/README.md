@@ -93,6 +93,19 @@ Some cameras may reject the extra talkback login. go2rtc then uses the preview c
 
 By default, go2rtc uses the camera's first supported mono format and prefers 16 kHz over lower rates when available. It can upsample lower-rate input, including 8 kHz browser audio. Set `options=talkrate:8000` to request 8 kHz and allow downsampling when the camera offers that rate. If the camera lacks the requested rate, video and camera audio can still stream. A talkback-only source reports a setup error.
 
+### Echo cancellation preview
+
+This fork-only preview uses [Martijn’s echo canceller](https://github.com/AlexxIT/go2rtc/pull/2818). Keep your recording source and add a separate stream for calls. Set `backchannel=0` on the recording source if it currently offers talkback.
+
+```yaml
+streams:
+  camera_call:
+    - reolink://${REOLINK_USER}:${REOLINK_PASSWORD}@camera.local/sub?options=aec:true
+    - ffmpeg:camera_call#audio=opus
+```
+
+Use `camera_call` for calls only. It requires a camera that supplies a microphone and speaker reference during 16 kHz talkback (`mixAudioStream`), with separate TCP connections for the call video and speaker. The call stream uses the echo-cancelled microphone in place of the camera’s usual audio.
+
 ## Advanced configuration
 
 ### UID discovery

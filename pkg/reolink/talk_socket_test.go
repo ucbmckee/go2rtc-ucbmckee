@@ -10,13 +10,14 @@ import (
 )
 
 func TestTalkSocketTransportFailure(t *testing.T) {
-	const ability = `<body><TalkAbility version="1.1"><duplexList><duplex>fullDuplex</duplex></duplexList><audioStreamModeList><audioStreamMode>speaker</audioStreamMode></audioStreamModeList><audioConfigList><audioConfig><audioType>adpcm</audioType><sampleRate>16000</sampleRate><samplePrecision>16</samplePrecision><lengthPerEncoder>1016</lengthPerEncoder><soundTrack>mono</soundTrack></audioConfig></audioConfigList></TalkAbility></body>`
+	const ability = `<body><TalkAbility version="1.1"><duplexList><duplex>fullDuplex</duplex></duplexList><audioStreamModeList><audioStreamMode>mixAudioStream</audioStreamMode><audioStreamMode>speaker</audioStreamMode></audioStreamModeList><audioConfigList><audioConfig><audioType>adpcm</audioType><sampleRate>16000</sampleRate><samplePrecision>16</samplePrecision><lengthPerEncoder>1016</lengthPerEncoder><soundTrack>mono</soundTrack></audioConfig></audioConfigList></TalkAbility></body>`
 	for _, tc := range []struct {
 		name, options string
 		refuseLogin   bool
 		loginAttempts int32
 	}{
 		{name: "dedicated_by_default", loginAttempts: 3},
+		{name: "dedicated_mix", options: "&options=aec:true", loginAttempts: 3},
 		{name: "opt_out", options: "&options=talksocket:false", loginAttempts: 1},
 		{name: "login_refused", refuseLogin: true, loginAttempts: 2},
 	} {
@@ -59,8 +60,20 @@ func TestTalkSocketTransportFailure(t *testing.T) {
 			requireNoError(t, err)
 			preview := <-previews
 
+			mode := "speaker"
+			if producer.source.aec {
+				mode = "mixAudioStream"
+			}
+			format, supported, err := producer.probeTalk()
+			requireNoError(t, err)
+			if !supported || format.Mode != mode {
+				t.Fatalf("probe mode %q, want %q", format.Mode, mode)
+			}
 			talk, err := producer.startTalk(ctx)
 			requireNoError(t, err)
+			if talk.Format() != format {
+				t.Fatalf("started with %+v, probed %+v", talk.Format(), format)
+			}
 			if own, ok := talk.(*dedicatedTalk); ok {
 				requireNoError(t, talk.Close(ctx))
 				select {

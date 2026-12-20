@@ -77,7 +77,10 @@ func (r *Registry) Dial(rawURL string) (*Producer, error) {
 			if profile.ctx.Err() == nil {
 				ctx, cancel := context.WithCancel(profile.stopCtx)
 				profile.talk = &backchannel{
-					producer: profile, ctx: ctx, cancel: cancel, format: format, allowDownsample: s.talkRate != 0,
+					producer: profile, ctx: ctx, cancel: cancel, format: format, allowDownsample: s.talkRate != 0 && !s.aec,
+				}
+				if s.aec && duplexCompatible(format) {
+					profile.talk.duplex = newDuplex(profile)
 				}
 			}
 			profile.mu.Unlock()
@@ -86,6 +89,10 @@ func (r *Registry) Dial(rawURL string) (*Producer, error) {
 	if err = profile.activeError(); err != nil {
 		r.abort(profile)
 		return nil, err
+	}
+	if s.aec && (profile.talk == nil || profile.talk.duplex == nil) {
+		r.abort(profile)
+		return nil, errors.Join(errDuplexUnsupported, talkErr)
 	}
 	if s.suppressVideo && s.suppressAudio && profile.talk == nil {
 		r.abort(profile)

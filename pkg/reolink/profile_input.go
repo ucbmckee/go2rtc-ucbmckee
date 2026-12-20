@@ -13,7 +13,7 @@ import (
 type profileInput interface {
 	Read(context.Context) (baichuan.MediaPacket, error)
 	Err() error
-	ProbeTalk(context.Context, uint8, uint32) (baichuan.TalkFormat, error)
+	ProbeTalk(context.Context, *source) (baichuan.TalkFormat, error)
 	StartTalk(context.Context, *Camera, *source) (talkSession, error)
 	Discover(context.Context, uint8) discoverySnapshot
 	Abort() error
@@ -96,7 +96,7 @@ func (p *Producer) probeTalk() (baichuan.TalkFormat, bool, error) {
 		return baichuan.TalkFormat{}, false, err
 	}
 	ctx, cancel := context.WithTimeout(p.ctx, p.sourceTimeout())
-	format, err := input.ProbeTalk(ctx, p.key.Channel, p.source.talkRate)
+	format, err := input.ProbeTalk(ctx, p.source)
 	cancel()
 	if err != nil {
 		var unsupported *baichuan.UnsupportedTalkError
@@ -231,15 +231,22 @@ func (i *baichuanInput) Err() error {
 	return nil
 }
 
-func (i *baichuanInput) ProbeTalk(ctx context.Context, channel uint8, sampleRate uint32) (baichuan.TalkFormat, error) {
-	return i.client.ProbeTalkAtRate(ctx, channel, sampleRate)
+func (i *baichuanInput) ProbeTalk(ctx context.Context, s *source) (baichuan.TalkFormat, error) {
+	if s.aec {
+		return i.client.ProbeMixTalkAtRate(ctx, s.channel, s.talkRate)
+	}
+	return i.client.ProbeTalkAtRate(ctx, s.channel, s.talkRate)
 }
 
 func (i *baichuanInput) StartTalk(ctx context.Context, camera *Camera, s *source) (talkSession, error) {
 	if s.talkSocket {
 		client, err := loginBaichuan(ctx, camera, s.config)
 		if err == nil {
-			talk, err := client.StartTalkAtRate(ctx, s.channel, s.talkRate)
+			start := client.StartTalkAtRate
+			if s.aec {
+				start = client.StartMixTalkAtRate
+			}
+			talk, err := start(ctx, s.channel, s.talkRate)
 			if err != nil {
 				return nil, errors.Join(err, client.Close())
 			}
@@ -247,7 +254,7 @@ func (i *baichuanInput) StartTalk(ctx context.Context, camera *Camera, s *source
 		}
 		// A refused login cannot have opened the speaker on the new socket.
 		var status *baichuan.StatusError
-		if !errors.As(err, &status) && !errors.Is(err, errLoginCooldown) {
+		if s.aec || !errors.As(err, &status) && !errors.Is(err, errLoginCooldown) {
 			return nil, err
 		}
 	}

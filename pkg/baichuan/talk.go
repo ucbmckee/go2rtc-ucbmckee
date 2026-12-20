@@ -32,6 +32,7 @@ type TalkFormat struct {
 	SampleRate      uint32
 	SamplePrecision uint32
 	SamplesPerBlock uint32
+	Mode            string
 }
 
 func (f TalkFormat) BytesPerBlock() int {
@@ -44,7 +45,16 @@ func (c *Client) ProbeTalk(ctx context.Context, channel uint8) (TalkFormat, erro
 
 // ProbeTalkAtRate selects a camera-advertised talk format. A zero sampleRate uses the default selection.
 func (c *Client) ProbeTalkAtRate(ctx context.Context, channel uint8, sampleRate uint32) (TalkFormat, error) {
-	config, err := c.talkConfig(ctx, channel, sampleRate)
+	return c.probeTalkAtRate(ctx, channel, sampleRate, false)
+}
+
+// ProbeMixTalkAtRate requires an advertised microphone and reference return.
+func (c *Client) ProbeMixTalkAtRate(ctx context.Context, channel uint8, sampleRate uint32) (TalkFormat, error) {
+	return c.probeTalkAtRate(ctx, channel, sampleRate, true)
+}
+
+func (c *Client) probeTalkAtRate(ctx context.Context, channel uint8, sampleRate uint32, mix bool) (TalkFormat, error) {
+	config, err := c.talkConfig(ctx, channel, sampleRate, mix)
 	if err != nil {
 		return TalkFormat{}, err
 	}
@@ -61,7 +71,7 @@ func (c *Client) noSpeaker(ctx context.Context) bool {
 	return err == nil && reportsNoSpeaker(response.payload)
 }
 
-func (c *Client) talkConfig(ctx context.Context, channel uint8, sampleRate uint32) (talkConfig, error) {
+func (c *Client) talkConfig(ctx context.Context, channel uint8, sampleRate uint32, mix bool) (talkConfig, error) {
 	if err := c.Login(ctx); err != nil {
 		return talkConfig{}, err
 	}
@@ -83,7 +93,7 @@ func (c *Client) talkConfig(ctx context.Context, channel uint8, sampleRate uint3
 	if err != nil {
 		return talkConfig{}, fmt.Errorf("baichuan: decode talk ability: %w", err)
 	}
-	return selectTalkConfig(channel, ability, sampleRate)
+	return selectTalkConfig(channel, ability, sampleRate, mix)
 }
 
 func unsupportedTalkStatus(code uint16) bool {
@@ -98,7 +108,7 @@ func unsupportedTalkStatus(code uint16) bool {
 func formatOf(config talkConfig) TalkFormat {
 	return TalkFormat{
 		SampleRate: config.Audio.SampleRate, SamplePrecision: config.Audio.SamplePrecision,
-		SamplesPerBlock: config.Audio.SamplesPerBlock,
+		SamplesPerBlock: config.Audio.SamplesPerBlock, Mode: config.Mode,
 	}
 }
 
@@ -109,6 +119,7 @@ type Talk struct {
 	extension []byte
 
 	mu        sync.Mutex
+	returnMu  sync.Mutex
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeDone chan struct{}
@@ -129,7 +140,18 @@ func (c *Client) StartTalk(ctx context.Context, channel uint8) (*Talk, error) {
 
 // StartTalkAtRate opens a talk session. A zero sampleRate uses the default selection.
 func (c *Client) StartTalkAtRate(ctx context.Context, channel uint8, sampleRate uint32) (*Talk, error) {
-	config, err := c.talkConfig(ctx, channel, sampleRate)
+	return c.startTalkAtRate(ctx, channel, sampleRate, false)
+}
+
+// StartMixTalkAtRate opens a mixAudioStream session without resetting a busy speaker.
+// Use a dedicated client and close it on error. An unconfirmed start does not
+// authorize sending StopTalk because another client could own the speaker.
+func (c *Client) StartMixTalkAtRate(ctx context.Context, channel uint8, sampleRate uint32) (*Talk, error) {
+	return c.startTalkAtRate(ctx, channel, sampleRate, true)
+}
+
+func (c *Client) startTalkAtRate(ctx context.Context, channel uint8, sampleRate uint32, mix bool) (*Talk, error) {
+	config, err := c.talkConfig(ctx, channel, sampleRate, mix)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +159,7 @@ func (c *Client) StartTalkAtRate(ctx context.Context, channel uint8, sampleRate 
 	if err != nil {
 		return nil, err
 	}
-	if err = c.startTalk(ctx, config); err != nil {
+	if err = c.startTalk(ctx, config, mix); err != nil {
 		return nil, err
 	}
 	return &Talk{
@@ -145,7 +167,7 @@ func (c *Client) StartTalkAtRate(ctx context.Context, channel uint8, sampleRate 
 	}, nil
 }
 
-func (c *Client) startTalk(ctx context.Context, config talkConfig) error {
+func (c *Client) startTalk(ctx context.Context, config talkConfig, exclusive bool) error {
 	extension, err := buildTalkExtension(config.Channel, false)
 	if err != nil {
 		return err
@@ -158,22 +180,22 @@ func (c *Client) startTalk(ctx context.Context, config talkConfig) error {
 		command: commandTalkConfig, channel: config.Channel, class: classOffset,
 		extension: extension, payload: body,
 	}
-	if err = c.configureTalk(ctx, req); err != nil {
+	if err = c.configureTalk(ctx, req, exclusive); err != nil {
 		var status *StatusError
-		if ctx.Err() != nil || !errors.As(err, &status) || status.Code != 422 {
+		if exclusive || ctx.Err() != nil || !errors.As(err, &status) || status.Code != 422 {
 			return fmt.Errorf("baichuan: configure talk: %w", err)
 		}
 		if resetErr := c.stopTalk(ctx, config.Channel); resetErr != nil {
 			return errors.Join(fmt.Errorf("baichuan: reset stale talk: %w", err), resetErr)
 		}
-		if err = c.configureTalk(ctx, req); err != nil {
+		if err = c.configureTalk(ctx, req, false); err != nil {
 			return fmt.Errorf("baichuan: configure talk after reset: %w", err)
 		}
 	}
 	return nil
 }
 
-func (c *Client) configureTalk(ctx context.Context, req request) error {
+func (c *Client) configureTalk(ctx context.Context, req request, exclusive bool) error {
 	var unclaimed bool
 	_, err := c.roundTripWithCancel(ctx, req, func(replies <-chan message) {
 		// Keep correlating the reply long enough to distinguish acceptance from refusal.
@@ -184,7 +206,7 @@ func (c *Client) configureTalk(ctx context.Context, req request) error {
 			unclaimed = responseError(reply.header) == nil
 		case <-c.done:
 		case <-timer.C:
-			unclaimed = true
+			unclaimed = !exclusive
 		}
 	})
 	if unclaimed {
@@ -242,7 +264,10 @@ func (t *Talk) WriteBlock(ctx context.Context, block []byte) error {
 
 func (t *Talk) Close(ctx context.Context) error {
 	t.closeOnce.Do(func() {
+		t.returnMu.Lock()
 		t.closed.Store(true)
+		t.clearReturn()
+		t.returnMu.Unlock()
 		// Close gates worker registration with the same lock before waiting.
 		t.client.loginMu.Lock()
 		defer t.client.loginMu.Unlock()

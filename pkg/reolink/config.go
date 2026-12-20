@@ -21,6 +21,7 @@ type source struct {
 	backchannel   bool
 	talkSocket    bool
 	talkRate      uint32
+	aec           bool
 	suppressVideo bool
 	suppressAudio bool
 	refetch       bool
@@ -173,6 +174,16 @@ func parseURL(rawURL string) (source, error) {
 	if s.talkSocket && !talkSocketSupported {
 		return source{}, fmt.Errorf("reolink: talksocket requires TCP backchannel")
 	}
+	if s.aec {
+		if !s.talkSocket || s.sharedTCP || s.suppressVideo || s.suppressAudio {
+			return source{}, fmt.Errorf("reolink: aec requires video, audio and separate TCP talkback and preview")
+		}
+		if s.talkRate != 0 && s.talkRate != duplexRate {
+			return source{}, fmt.Errorf("reolink: aec requires 16000 Hz talkback")
+		}
+		s.talkRate = duplexRate
+		s.suppressAudio = true // The call's microphone replaces preview audio.
+	}
 	if s.suppressVideo && s.suppressAudio && !s.backchannel {
 		return source{}, fmt.Errorf("reolink: source has no enabled media")
 	}
@@ -181,7 +192,7 @@ func parseURL(rawURL string) (source, error) {
 }
 
 func (s *source) parseOptions(value string) error {
-	var seenACK, seenRefetch, seenShared, seenTalkSocket bool
+	var seenACK, seenRefetch, seenShared, seenTalkSocket, seenAEC bool
 	for _, option := range strings.Split(value, ",") {
 		key, value, explicit := strings.Cut(strings.TrimSpace(option), ":")
 		var optionValue, seen *bool
@@ -194,6 +205,8 @@ func (s *source) parseOptions(value string) error {
 			optionValue, seen = &s.refetch, &seenRefetch
 		case "talksocket":
 			optionValue, seen = &s.talkSocket, &seenTalkSocket
+		case "aec":
+			optionValue, seen = &s.aec, &seenAEC
 		case "talkrate":
 			if s.talkRate != 0 {
 				return fmt.Errorf("reolink: duplicate option")
